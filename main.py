@@ -37,7 +37,11 @@ def _label_to_company_and_ticker(label, label_to_ticker):
 # 구글 뉴스 RSS URL (한국어, 회사명+주식 검색)
 GOOGLE_NEWS_RSS_URL = "https://news.google.com/rss/search?q={query}&hl=ko&gl=KR&ceid=KR:ko"
 
+# 분석에 사용할 최대 기간(일). 리소스 최소화를 위해 1년으로 제한
+MAX_PERIOD_DAYS = 365
 
+
+@st.cache_data(ttl=1800)
 def fetch_news(company_name):
     """
     구글 뉴스 RSS로 뉴스 수집. yfinance 대신 사용.
@@ -159,6 +163,7 @@ def _quote_attr(q, attr: str, default=None):
     if hasattr(q, "get"): return q.get(attr, default)
     return getattr(q, attr, default)
 
+@st.cache_data(ttl=1800)
 def search_tickers(query: str):
     query = (query or "").strip()
     if not query: return [], "검색어를 입력해 주세요."
@@ -177,16 +182,19 @@ def search_tickers(query: str):
     except Exception as e:
         return [], f"검색 오류: {str(e)}"
 
+@st.cache_data(ttl=1800)
 def fetch_stock_data(ticker: str, period_days: int):
-    """순수하게 주가 정보(yf.Ticker, history)만 반환. 뉴스는 fetch_news_by_keyword로 별도 관리."""
+    """주가 history와 info만 반환 (캐시 가능). 기간은 최대 MAX_PERIOD_DAYS(1년)로 제한."""
     try:
+        period_days = min(int(period_days), MAX_PERIOD_DAYS)
         stock = yf.Ticker(ticker)
         end_date = datetime.now()
         start_date = end_date - timedelta(days=period_days)
         hist = stock.history(start=start_date, end=end_date)
         if hist.empty:
             return None, "데이터가 없습니다."
-        return (stock, hist), None
+        info = stock.info
+        return (hist, info), None
     except Exception as e:
         return None, str(e)
 
@@ -225,42 +233,39 @@ def run_app():
 
     if generate_clicked and selected_labels:
         label_to_ticker = st.session_state["label_to_ticker"]
-        # selected_labels에서 (회사명, 티커) 쌍 추출 → AI가 엉뚱한 회사로 오해하지 않도록 명시적 전달
         company_ticker_pairs = [
             _label_to_company_and_ticker(l, label_to_ticker) for l in selected_labels
         ]
         tickers = [t for _, t in company_ticker_pairs]
         tabs = st.tabs([f"📌 {t}" for t in tickers])
-        
-        for idx, (company_name, ticker) in enumerate(company_ticker_pairs):
-            with tabs[idx]:
-                res, err = fetch_stock_data(ticker, period_days)
-                if err:
-                    st.error(err)
-                    continue
-                stock, hist = res
-                
-                fig = go.Figure(data=[go.Scatter(x=hist.index, y=hist['Close'], name="Close", line=dict(color="#1f77b4"))])
-                fig.update_layout(template="plotly_white", margin=dict(l=20, r=20, t=40, b=20))
-                st.plotly_chart(fig, use_container_width=True)
-                
-                info = stock.info
-                c1, c2, c3 = st.columns(3)
-                c1.metric("PER", f"{info.get('trailingPE', 0):.2f}" if info.get('trailingPE') else "N/A")
-                c2.metric("시가총액", format_market_cap(info.get('marketCap')))
-                c3.metric("52주 최고가", f"{info.get('fiftyTwoWeekHigh', 0):,}" if info.get('fiftyTwoWeekHigh') else "N/A")
 
-                st.subheader("📝 AI 분석 보고서")
-                # 뉴스는 구글 뉴스 RSS로 수집 (주가는 yfinance 유지)
-                try:
-                    news_items, news_err = fetch_news(company_name)
-                except Exception as e:
-                    news_items, news_err = [], str(e)
-                if news_err:
-                    st.warning(f"뉴스 수집 중 오류: {news_err}")
-                if news_items:
-                    st.sidebar.info(f"뉴스 수집 성공: {len(news_items)}건")
-                with st.spinner(f"{company_name}({ticker}) 뉴스 분석 중..."):
+        with st.spinner("데이터 수집 및 분석 중..."):
+            for idx, (company_name, ticker) in enumerate(company_ticker_pairs):
+                with tabs[idx]:
+                    res, err = fetch_stock_data(ticker, period_days)
+                    if err:
+                        st.error(err)
+                        continue
+                    hist, info = res
+
+                    fig = go.Figure(data=[go.Scatter(x=hist.index, y=hist['Close'], name="Close", line=dict(color="#1f77b4"))])
+                    fig.update_layout(template="plotly_white", margin=dict(l=20, r=20, t=40, b=20))
+                    st.plotly_chart(fig, use_container_width=True)
+
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("PER", f"{info.get('trailingPE', 0):.2f}" if info.get('trailingPE') else "N/A")
+                    c2.metric("시가총액", format_market_cap(info.get('marketCap')))
+                    c3.metric("52주 최고가", f"{info.get('fiftyTwoWeekHigh', 0):,}" if info.get('fiftyTwoWeekHigh') else "N/A")
+
+                    st.subheader("📝 AI 분석 보고서")
+                    try:
+                        news_items, news_err = fetch_news(company_name)
+                    except Exception as e:
+                        news_items, news_err = [], str(e)
+                    if news_err:
+                        st.warning(f"뉴스 수집 중 오류: {news_err}")
+                    if news_items:
+                        st.sidebar.info(f"뉴스 수집 성공: {len(news_items)}건")
                     report, r_err = generate_gemini_report(ticker, company_name, news_items)
                     if r_err:
                         st.error(r_err)
